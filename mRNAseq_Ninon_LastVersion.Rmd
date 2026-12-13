@@ -1,0 +1,1605 @@
+---
+title: "Analyse mRNA-seq : DESeq2, TopGO et préparation MixOmics"
+author: "Ninon"
+date: "16/10/2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+  pdf_document:
+    toc: true
+---
+
+# Objectifs
+
+Ce document regroupe les étapes de l'analyse RNA-seq :
+
+1.  Importer et vérifier les comptages et les métadonnées.
+2.  Explorer la qualité des échantillons (tailles de librairies et ACP/PCA).
+3.  Réaliser l'analyse différentielle avec **DESeq2**, par stade et par tissu.
+4.  Réaliser l'enrichissement fonctionnel **TopGO**.
+5.  Exporter les matrices et métadonnées nécessaires à **MixOmics**.
+
+# Analyse
+
+Les tableaux et graphiques produits par les commandes R seront intégrés au document lorsque c'est possible ; les fichiers CSV, PDF et PNG sont également enregistrés dans le dossier du projet.
+
+ANALYSE mRNA-seq : DESeq2 + TopGO + visualisations
+
+Objectif : 1. Préparer les comptages et les métadonnées 2. Contrôler la qualité et explorer les échantillons (PCA) 3. Identifier les gènes différentiellement exprimés 4. Réaliser l'enrichissement fonctionnel TopGO par stade/tissu 5. Exporter les matrices et résultats utiles pour MixOmics
+
+IMPORTANT : - Les analyses TopGO ci-dessous portent sur les gènes surexprimés (padj \< 0.05 et log2FC \> 1).
+
+```{r Packages, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 0. Packages
+############################################################
+
+library(DESeq2)
+library(AnnotationDbi)
+library(org.Ss.eg.db)
+library(topGO)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(pheatmap)
+library(matrixStats)
+library(tibble)
+```
+
+```{r Dataset, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 1. Dossier de travail et import des comptages
+############################################################
+
+# Définir le dossier dans lequel seront enregistrés les résultats.
+# Adapter ce chemin à ton ordinateur.
+project_dir <- "C:/Users/ninon/OneDrive/Bureau/M2-PRIAM/Courses/Scientific_Project/R"
+
+# Fichier de comptages RNA-seq
+counts_file <- file.path(project_dir, "mRNAseq_counts.txt")
+
+# Tous les fichiers produits seront écrits dans ce dossier.
+setwd(project_dir)
+
+data_mRNAseq <- read.delim(
+  counts_file,
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+# Contrôler la taille du tableau et ses premières lignes.
+print(dim(data_mRNAseq))
+print(head(data_mRNAseq[, 1:min(5, ncol(data_mRNAseq))]))
+
+# Dans ce jeu de données, les colonnes 3 à 50 correspondent
+# aux 48 échantillons ; la première colonne contient l'ID du gène.
+stopifnot(ncol(data_mRNAseq) >= 50)
+
+counts_mRNAseq <- as.matrix(data_mRNAseq[, 3:50])
+storage.mode(counts_mRNAseq) <- "numeric"
+
+gene_ids_full <- as.character(data_mRNAseq[[1]])
+rownames(counts_mRNAseq) <- gene_ids_full
+
+# DESeq2 attend des comptages entiers, sans valeurs négatives
+# ni valeurs manquantes.
+stopifnot(all(is.finite(counts_mRNAseq)))
+stopifnot(all(counts_mRNAseq >= 0))
+stopifnot(!anyDuplicated(colnames(counts_mRNAseq)))
+stopifnot(!anyDuplicated(rownames(counts_mRNAseq)))
+
+# Vérifier que les comptages sont des nombres entiers.
+if (any(abs(counts_mRNAseq - round(counts_mRNAseq)) > 1e-8)) {
+  stop("La matrice contient des valeurs non entières : vérifier le fichier source.")
+}
+counts_mRNAseq <- round(counts_mRNAseq)
+
+cat("Nombre de gènes importés :", nrow(counts_mRNAseq), "\n")
+cat("Nombre d'échantillons :", ncol(counts_mRNAseq), "\n")
+```
+
+```{r Samples data, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 2. Métadonnées des échantillons
+############################################################
+
+# Les noms d'échantillons sont supposés suivre ce format :
+# stage1_cerebellum_rep1, stage2_kidney_rep3, etc.
+# On extrait le stade et le tissu à partir du nom de chaque échantillon.
+
+sample_names <- colnames(counts_mRNAseq)
+parts <- strsplit(sample_names, "_")
+
+meta_mRNAseq <- data.frame(
+  sample = sample_names,
+  stage = factor(
+    sub("stage", "", vapply(parts, `[`, character(1), 1)),
+    levels = c("1", "2", "3")
+  ),
+  tissue = factor(
+    vapply(parts, `[`, character(1), 2),
+    levels = c("cerebellum", "kidney", "liver", "muscle")
+  ),
+  row.names = sample_names
+)
+
+# Vérifier les métadonnées avant toute analyse.
+print(meta_mRNAseq)
+print(table(meta_mRNAseq$stage, meta_mRNAseq$tissue))
+
+stopifnot(!anyNA(meta_mRNAseq$stage))
+stopifnot(!anyNA(meta_mRNAseq$tissue))
+stopifnot(identical(rownames(meta_mRNAseq), colnames(counts_mRNAseq)))
+
+# Exporter les métadonnées : elles seront utiles pour MixOmics.
+write.csv(
+  meta_mRNAseq,
+  file = "RNAseq_sample_metadata.csv",
+  row.names = TRUE
+)
+```
+
+```{r DESeq2, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 3. Préparation DESeq2 et filtrage des gènes
+############################################################
+
+# Le modèle global inclut le stade, le tissu et leur interaction.
+# L'interaction permet au profil d'expression associé au tissu
+# de varier selon le stade.
+dds <- DESeqDataSetFromMatrix(
+  countData = counts_mRNAseq,
+  colData = meta_mRNAseq,
+  design = ~ stage + tissue + stage:tissue
+)
+
+# Filtrage minimal : garder les gènes qui ont au moins 10 comptages
+# dans au moins 2 échantillons. Cela retire une partie des gènes
+# très faiblement exprimés, moins informatifs pour l'analyse.
+keep <- rowSums(counts(dds) >= 10) >= 2
+dds <- dds[keep, ]
+
+cat("Gènes après filtrage :", nrow(dds), "\n")
+
+# Estimer les facteurs de taille et les dispersions, puis ajuster
+# le modèle DESeq2 global.
+dds <- DESeq(dds)
+```
+
+```{r Preparation, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 4. Normalisation et transformation pour l'exploration
+############################################################
+
+# La transformation VST stabilise la variance entre gènes.
+# Elle convient aux PCA, heatmaps et analyses exploratoires.
+# Les comptages bruts restent utilisés par DESeq2 pour les tests.
+vsd <- vst(dds, blind = FALSE)
+expr_vst <- assay(vsd)
+
+# Vérifier les dimensions : lignes = gènes, colonnes = échantillons.
+print(dim(expr_vst))
+
+# Exporter la matrice VST avec les gènes en lignes.
+write.csv(
+  expr_vst,
+  file = "RNAseq_expression_VST_genes_en_lignes.csv",
+  quote = TRUE
+)
+
+# La transformation rlog (regularized log) est déjà à l'échelle log2 et stabilise aussi la variance. Elle est utilisée ici pour le boxplot de comparaison (5.2) et pour la corrélation de Spearman (5.3).
+rld <- rlog(dds, blind = FALSE)
+expr_rlog <- assay(rld)
+print(dim(expr_rlog))
+
+write.csv(
+  expr_rlog,
+  file = "RNAseq_expression_rlog_genes_en_lignes.csv",
+  quote = TRUE
+)
+```
+
+```{r Quality control, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 5. Contrôle qualité : bibliothèque
+############################################################
+
+# 5.1. Nombre total de comptages par échantillon
+library_sizes <- colSums(counts(dds))
+
+qc_df <- data.frame(
+  sample = names(library_sizes),
+  total_counts = as.numeric(library_sizes),
+  stage = meta_mRNAseq[names(library_sizes), "stage"],
+  tissue = meta_mRNAseq[names(library_sizes), "tissue"]
+)
+
+p_library <- ggplot(
+  qc_df,
+  aes(x = sample, y = total_counts, fill = tissue)
+) +
+  geom_col() +
+  facet_grid(~ stage, scales = "free_x", space = "free_x") +
+  labs(
+    title = "RNA-seq - Counts effectif per sample",
+    x = "Échantillon",
+    y = "Comptages bruts totaux",
+    fill = "Tissu"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)
+  )
+
+print(p_library)
+ggsave("RNAseq_QC_library_sizes.png", p_library,
+       width = 13, height = 6, dpi = 300)
+
+#5.2. Distribution de comptages par échantillon
+sample_order <- rownames(meta_mRNAseq)[
+  order(meta_mRNAseq$stage, meta_mRNAseq$tissue, rownames(meta_mRNAseq))
+]
+
+make_count_long <- function(mat, label, log_transform = TRUE) {
+  # log_transform = FALSE pour les matrices déjà à l'échelle log2 (rlog)
+  mat <- mat[, sample_order, drop = FALSE]
+  if (log_transform) mat <- log2(mat + 1)
+  as.data.frame(mat) |>
+    rownames_to_column("gene_id") |>
+    pivot_longer(-gene_id, names_to = "sample", values_to = "log2_count") |>
+    mutate(
+      sample = factor(sample, levels = sample_order),
+      tissue = meta_mRNAseq[as.character(sample), "tissue"],
+      stage  = meta_mRNAseq[as.character(sample), "stage"],
+      type   = label
+    )
+}
+
+# Fonction de tracé : un graphique par type de données, chacun avec son
+# propre axe y (le rlog et log2(x + 1) n'ont pas la même échelle).
+plot_count_dist <- function(long_df, title, ylab, ymin = 0, ymax = 25) {
+  ggplot(long_df, aes(x = sample, y = log2_count, fill = tissue)) +
+    geom_boxplot(outlier.shape = NA, linewidth = 0.3) +
+    facet_grid(~ stage, scales = "free_x", space = "free_x",
+               labeller = labeller(stage = function(x) paste("Stade", x))) +
+    labs(title = title, x = "Échantillon", y = ylab, fill = "Tissu") +
+    scale_y_continuous(breaks = seq(ymin, ymax, by = 5)) +
+    coord_cartesian(ylim = c(ymin, ymax)) +
+    theme_classic(base_size = 11) +
+    theme(
+      axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+      strip.text = element_text(face = "bold")
+    )
+}
+
+# Graphique 1 : comptages bruts, log2(comptage + 1)
+count_long_raw <- make_count_long(counts(dds, normalized = FALSE), "Comptages bruts")
+p_count_dist_raw <- plot_count_dist(
+  count_long_raw,
+  "RNA-seq - Count distribution (raw counts)",
+  "log2(comptage + 1)",
+  ymin = 0, ymax = 25
+)
+print(p_count_dist_raw)
+ggsave("RNAseq_QC_count_distribution_raw.png", p_count_dist_raw,
+       width = 14, height = 5, dpi = 300)
+
+# Graphique 2 : données rlog (déjà à l'échelle log2)
+count_long_rlog <- make_count_long(expr_rlog, "Données rlog", log_transform = FALSE)
+p_count_dist_rlog <- plot_count_dist(
+  count_long_rlog,
+  "RNA-seq - Count distribution (rlog)",
+  "rlog",
+  ymin = 0, ymax = 25
+)
+print(p_count_dist_rlog)
+ggsave("RNAseq_QC_count_distribution_rlog.png", p_count_dist_rlog,
+       width = 14, height = 5, dpi = 300)
+
+# Statistiques descriptives par échantillon (comptages bruts, gènes filtrés).
+raw_counts <- counts(dds, normalized = FALSE)
+stats_samples <- data.frame(
+  sample           = colnames(raw_counts),
+  total_counts     = colSums(raw_counts),
+  genes_detected   = colSums(raw_counts > 0),
+  zero_percent     = 100 * colMeans(raw_counts == 0),
+  mean_count       = colMeans(raw_counts),
+  median_count     = matrixStats::colMedians(raw_counts)
+)
+print(stats_samples)
+print(summary(stats_samples[, -1]))
+write.csv(stats_samples, "RNAseq_QC_sample_count_stats.csv", row.names = FALSE)
+
+# 5.3. Corrélation de Spearman entre échantillons
+# Corrélation calculée sur la matrice VST (gènes filtrés), Spearman est basée sur les rangs, donc robuste aux valeurs extrêmes.
+suppressPackageStartupMessages({
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(grid)
+})
+
+cor_samples <- cor(expr_rlog, method = "spearman",
+                   use = "pairwise.complete.obs")
+
+# Clustering hiérarchique des échantillons
+hc  <- hclust(dist(cor_samples), method = "complete")
+ord <- hc$order
+
+# Palette bleu -> jaune -> rouge (rouge = corrélation forte). Échelle adaptée à la plage observée :
+# avec peu de variation entre échantillons, une échelle 0-1 écraserait
+# tout le contraste ; on utilise donc min(cor) -> 1.
+cor_min <- floor(min(cor_samples) * 20) / 20
+pal     <- rev(brewer.pal(11, "RdYlBu")[1:10])  # bleu (faible) -> jaune -> rouge (forte corrélation)
+col_fun <- colorRamp2(seq(cor_min, 1, length.out = 10), pal)
+
+# Annotation stade / tissu
+ann_df <- data.frame(
+  Stage  = meta_mRNAseq[colnames(cor_samples), "stage"],
+  Tissue = meta_mRNAseq[colnames(cor_samples), "tissue"],
+  row.names = colnames(cor_samples)
+)
+ann_col <- list(
+  Stage  = setNames(brewer.pal(3, "Greys"), levels(meta_mRNAseq$stage)),
+  Tissue = setNames(brewer.pal(4, "Set2"),  levels(meta_mRNAseq$tissue))
+)
+col_ann <- HeatmapAnnotation(df = ann_df, col = ann_col,
+                             annotation_name_side = "left")
+
+ht <- Heatmap(
+  cor_samples,
+  name = "Spearman",
+  col = col_fun,
+  cluster_rows = hc,
+  cluster_columns = FALSE,
+  column_order = rev(ord),
+  row_dend_side = "left",
+  row_dend_width = unit(3, "cm"),
+  row_dend_gp = gpar(col = "#A50026", lwd = 1.2),
+  row_names_side = "right",
+  column_names_side = "top",
+  column_names_rot = 60,
+  row_names_gp = gpar(fontsize = 9),
+  column_names_gp = gpar(fontsize = 9),
+  rect_gp = gpar(col = "white", lwd = 0.8),
+  column_title = "RNA-seq - Spearman Correlation of rlog Expression",
+  column_title_gp = gpar(fontsize = 14),
+  top_annotation = col_ann,
+  heatmap_legend_param = list(
+    direction = "horizontal",
+    legend_width = unit(7, "cm"),
+    title = ""
+  )
+)
+
+png("RNAseq_spearman_correlation.png", width = 3000, height = 2800, res = 300)
+draw(ht, heatmap_legend_side = "bottom")
+invisible(dev.off())
+
+# Afficher dans le document
+draw(ht, heatmap_legend_side = "bottom")
+
+write.csv(cor_samples, "RNAseq_spearman_correlation_matrix.csv")
+
+# Exemple : échantillons les plus corrélés avec un échantillon de référence
+# (à changer au besoin) et corrélation moyenne par tissu.
+ref_sample <- "stage3_liver_rep1"
+if (!ref_sample %in% rownames(cor_samples)) ref_sample <- rownames(cor_samples)[1]
+x <- cor_samples[ref_sample, ]
+x <- x[names(x) != ref_sample]
+cat("\nÉchantillon de référence :", ref_sample, "\n")
+print(head(sort(x, decreasing = TRUE), 10))
+print(tapply(x, meta_mRNAseq[names(x), "tissue"], mean))
+
+# Contrôle global : corrélation moyenne intra- vs inter-tissu.
+same_tissue <- outer(meta_mRNAseq$tissue, meta_mRNAseq$tissue, "==")
+dimnames(same_tissue) <- list(rownames(meta_mRNAseq), rownames(meta_mRNAseq))
+same_tissue <- same_tissue[rownames(cor_samples), colnames(cor_samples)]
+off_diag <- row(cor_samples) != col(cor_samples)
+cat("Corrélation moyenne, même tissu :",
+    round(mean(cor_samples[same_tissue & off_diag]), 4), "\n")
+cat("Corrélation moyenne, tissus différents :",
+    round(mean(cor_samples[!same_tissue]), 4), "\n")
+
+# 5.4. Résumé des corrélations de Spearman par catégorie (équivalent de la Figure 1C de Bai et al. 2023)
+
+# Trois catégories de paires d'échantillons, comme dans l'étude :
+#   - Tissues    : tissus différents, même stade
+#   - Stages     : même tissu, stades différents
+#   - Replicates : même tissu, même stade (réplicats biologiques)
+# La matrice cor_samples (Spearman sur rlog) vient de la section 5.3.
+
+pair_idx <- which(upper.tri(cor_samples), arr.ind = TRUE)
+pair_df <- data.frame(
+  s1 = rownames(cor_samples)[pair_idx[, 1]],
+  s2 = colnames(cor_samples)[pair_idx[, 2]],
+  r  = cor_samples[pair_idx],
+  stringsAsFactors = FALSE
+) |>
+  mutate(
+    tissue1 = as.character(meta_mRNAseq[s1, "tissue"]),
+    tissue2 = as.character(meta_mRNAseq[s2, "tissue"]),
+    stage1  = as.character(meta_mRNAseq[s1, "stage"]),
+    stage2  = as.character(meta_mRNAseq[s2, "stage"]),
+    category = case_when(
+      tissue1 == tissue2 & stage1 == stage2 ~ "Replicates",
+      tissue1 == tissue2 & stage1 != stage2 ~ "Stages",
+      tissue1 != tissue2 & stage1 == stage2 ~ "Tissues",
+      TRUE ~ NA_character_
+    )
+  ) |>
+  filter(!is.na(category)) |>
+  mutate(category = factor(category, levels = c("Tissues", "Stages", "Replicates")))
+
+cor_cat_summary <- pair_df |>
+  group_by(category) |>
+  summarise(n_pairs = n(), mean_r = mean(r), sd_r = sd(r),
+            min_r = min(r), max_r = max(r), .groups = "drop")
+print(cor_cat_summary)
+write.csv(cor_cat_summary, "RNAseq_spearman_by_category.csv", row.names = FALSE)
+
+cat_cols <- c(Tissues = "#FFD92F", Stages = "#8DC63F", Replicates = "#F7941D")
+y_min_cor <- 0   # comme dans l'étude ; mettre par ex. 0.7 pour zoomer
+
+p_cor_cat <- ggplot(pair_df, aes(x = category, y = r, fill = category)) +
+  stat_summary(fun = mean, geom = "col", width = 0.7,
+               colour = "black", linewidth = 0.4) +
+  stat_summary(fun.data = function(x) data.frame(y = mean(x),
+                                                 ymin = mean(x) - sd(x),
+                                                 ymax = mean(x) + sd(x)),
+               geom = "errorbar", width = 0.2) +
+  geom_jitter(width = 0.15, size = 0.8, alpha = 0.6) +
+  geom_text(data = cor_cat_summary,
+            aes(x = category, y = 1.04, label = sprintf("%.3f", mean_r)),
+            inherit.aes = FALSE, size = 3.5) +
+  scale_fill_manual(values = cat_cols, guide = "none") +
+  scale_y_continuous(breaks = seq(0, 1, 0.2)) +
+  coord_cartesian(ylim = c(y_min_cor, 1.08)) +
+  labs(
+    title = "Spearman's r of RNA-seq expression (rlog)",
+    subtitle = "Mean (± SD) per category; each point is a pair of samples",
+    x = NULL, y = "Spearman's r"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+print(p_cor_cat)
+ggsave("RNAseq_spearman_by_category.png", p_cor_cat, width = 6, height = 5, dpi = 300)
+```
+
+```{r PCA, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 6. PCA sur la matrice VST
+############################################################
+
+# Chaque point représente un échantillon. La distance entre les points
+# résume les différences globales de profils d'expression.
+pca <- prcomp(t(expr_vst), center = TRUE, scale. = FALSE)
+percentVar <- 100 * (pca$sdev^2 / sum(pca$sdev^2))
+
+pca_df <- data.frame(
+  sample = rownames(pca$x),
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  stage = meta_mRNAseq[rownames(pca$x), "stage"],
+  tissue = meta_mRNAseq[rownames(pca$x), "tissue"]
+)
+
+p_pca_tissue <- ggplot(pca_df, aes(PC1, PC2, color = tissue)) +
+  geom_point(size = 3) +
+  stat_ellipse(
+    aes(group = tissue),
+    level = 0.95,
+    linewidth = 0.6
+  ) +
+  labs(
+    title = "PCA RNA-seq - Color per tissue",
+    x = paste0("PC1 (", round(percentVar[1], 1), "%)"),
+    y = paste0("PC2 (", round(percentVar[2], 1), "%)"),
+    color = "Tissu"
+  ) +
+  theme_classic(base_size = 13)
+
+print(p_pca_tissue)
+ggsave("RNAseq_PCA_tissue.png", p_pca_tissue,
+       width = 8, height = 6, dpi = 300)
+
+p_pca_stage <- ggplot(pca_df, aes(PC1, PC2, color = stage)) +
+  geom_point(size = 3) +
+  stat_ellipse(
+    aes(group = stage),
+    level = 0.95,
+    linewidth = 0.6
+  ) +
+  labs(
+    title = "PCA RNA-seq - Color per stage",
+    x = paste0("PC1 (", round(percentVar[1], 1), "%)"),
+    y = paste0("PC2 (", round(percentVar[2], 1), "%)"),
+    color = "Stade"
+  ) +
+  theme_classic(base_size = 13)
+
+print(p_pca_stage)
+ggsave("RNAseq_PCA_stage.png", p_pca_stage,
+       width = 8, height = 6, dpi = 300)
+
+# PCA facettée : observer les différences entre tissus séparément
+# pour chacun des stades.
+p_pca_by_stage <- ggplot(pca_df, aes(PC1, PC2, color = tissue)) +
+  geom_point(size = 3) +
+  stat_ellipse(
+    aes(group = tissue),
+    level = 0.95,
+    linewidth = 0.6
+  ) +
+  facet_wrap(~ stage) +
+  labs(
+    title = "PCA RNA-seq - Tissues within each stage",
+    x = paste0("PC1 (", round(percentVar[1], 1), "%)"),
+    y = paste0("PC2 (", round(percentVar[2], 1), "%)"),
+    color = "Tissu"
+  ) +
+  theme_classic(base_size = 13)
+
+print(p_pca_by_stage)
+ggsave("RNAseq_PCA_tissue_by_stage.png", p_pca_by_stage,
+       width = 12, height = 5, dpi = 300)
+```
+
+```{r Gene annotation, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 7. Annotation des gènes : symboles vers identifiants Entrez
+############################################################
+
+# Les identifiants de départ ont le format ENSSSCG...|SYMBOL.
+# On extrait la partie après "|" pour essayer de faire la conversion
+# vers ENTREZID, utilisé par l'annotation org.Ss.eg.db.
+gene_symbols <- sub(".*\\|", "", rownames(dds))
+names(gene_symbols) <- rownames(dds)
+
+gene_map <- AnnotationDbi::select(
+  org.Ss.eg.db,
+  keys = unique(gene_symbols),
+  keytype = "SYMBOL",
+  columns = c("SYMBOL", "ENTREZID")
+)
+
+gene_map <- gene_map[
+  !is.na(gene_map$SYMBOL) & !is.na(gene_map$ENTREZID),
+]
+gene_map <- unique(gene_map)
+
+# Un seul ENTREZID par symbole pour éviter qu'un symbole soit
+# représenté plusieurs fois dans la liste d'annotation.
+gene_map <- gene_map[!duplicated(gene_map$SYMBOL), ]
+
+gene_to_entrez <- gene_map$ENTREZID[
+  match(gene_symbols, gene_map$SYMBOL)
+]
+names(gene_to_entrez) <- rownames(dds)
+
+cat("Gènes conservés après filtrage :", nrow(dds), "\n")
+cat("Gènes avec identifiant Entrez :", sum(!is.na(gene_to_entrez)), "\n")
+cat("Proportion annotée :",
+    round(100 * mean(!is.na(gene_to_entrez)), 1), "%\n")
+
+# Exporter la correspondance pour documenter l'annotation.
+gene_annotation <- data.frame(
+  gene_id = names(gene_to_entrez),
+  gene_symbol = gene_symbols[names(gene_to_entrez)],
+  ENTREZID = as.character(gene_to_entrez),
+  stringsAsFactors = FALSE
+)
+write.csv(gene_annotation, "RNAseq_gene_annotation.csv", row.names = FALSE)
+```
+
+```{r GO annotation cover}
+############################################################
+# 7bis. Calcul de la couverture d'annotation GO
+############################################################
+
+# Les gènes sont déjà associés à des identifiants ENTREZID
+# dans l'objet gene_to_entrez.
+# Le dénominateur correspond à tous les gènes conservés après
+# filtrage dans DESeq2 (nrow(dds)).
+
+# Récupérer les annotations GO associées aux identifiants Entrez
+entrez_ids <- unique(na.omit(as.character(gene_to_entrez)))
+
+go_annotations <- AnnotationDbi::select(
+  org.Ss.eg.db,
+  keys = entrez_ids,
+  keytype = "ENTREZID",
+  columns = c("GO", "ONTOLOGY")
+)
+
+# Conserver uniquement les annotations GO valides
+go_annotations <- go_annotations[
+  !is.na(go_annotations$GO) &
+    !is.na(go_annotations$ONTOLOGY),
+]
+
+# Identifiants Entrez associés à au moins un terme GO
+entrez_with_GO <- unique(as.character(
+  go_annotations$ENTREZID
+))
+
+# Identifiants Entrez associés à au moins un terme GO-BP
+entrez_with_BP <- unique(as.character(
+  go_annotations$ENTREZID[
+    go_annotations$ONTOLOGY == "BP"
+  ]
+))
+
+# Calculer le nombre de gènes annotés
+n_total_genes <- length(gene_to_entrez)
+
+n_genes_GO <- sum(
+  !is.na(gene_to_entrez) &
+    as.character(gene_to_entrez) %in% entrez_with_GO
+)
+
+n_genes_BP <- sum(
+  !is.na(gene_to_entrez) &
+    as.character(gene_to_entrez) %in% entrez_with_BP
+)
+
+# Calculer les couvertures en pourcentage
+coverage_GO <- 100 * n_genes_GO / n_total_genes
+coverage_BP <- 100 * n_genes_BP / n_total_genes
+
+# Afficher les résultats
+cat("\n========== GO ANNOTATION COVERAGE ==========\n")
+cat("Total genes retained after filtering:", n_total_genes, "\n")
+cat("Genes annotated with at least one GO term:",
+    n_genes_GO, "\n")
+cat("Overall GO annotation coverage:",
+    round(coverage_GO, 2), "%\n")
+cat("Genes annotated with at least one GO-BP term:",
+    n_genes_BP, "\n")
+cat("GO-BP annotation coverage:",
+    round(coverage_BP, 2), "%\n")
+cat("============================================\n")
+
+# Exporter les résultats
+GO_coverage <- data.frame(
+  Annotation = c("All GO terms", "Biological Process (BP)"),
+  Total_genes = n_total_genes,
+  Annotated_genes = c(n_genes_GO, n_genes_BP),
+  Coverage_percent = round(c(coverage_GO, coverage_BP), 2)
+)
+
+write.csv(
+  GO_coverage,
+  "RNAseq_GO_annotation_coverage.csv",
+  row.names = FALSE
+)
+
+```
+
+
+```{r Differential analysis, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 8. Analyse différentielle temporelle au sein de chaque tissu
+############################################################
+
+# Objectif :
+# Pour chaque tissu, comparer chaque stade à la moyenne des deux autres.
+#
+# Exemples pour le cerebellum :
+#   Stage 1 vs moyenne des stages 2 et 3
+#   Stage 2 vs moyenne des stages 1 et 3
+#   Stage 3 vs moyenne des stages 1 et 2
+#
+# Le modèle ~ stage est ajusté séparément dans chaque tissu.
+# Les contrastes sont des combinaisons linéaires des coefficients
+# DESeq2, avec un poids égal pour chacun des deux autres stades.
+#
+# log2FC > 0 : expression plus élevée au stade cible que la moyenne
+#              des deux autres stades (sur l'échelle log2).
+# log2FC < 0 : expression plus faible au stade cible.
+#
+# TopGO est ensuite réalisé sur les gènes surexprimés au stade cible
+# (padj < 0.05 et log2FC > 1).
+
+results_DE <- list()
+results_topGO <- list()
+summary_DE <- list()
+
+stages <- c("1", "2", "3")
+tissues <- levels(droplevels(meta_mRNAseq$tissue))
+
+for (tis in tissues) {
+
+  message("\n========== Tissu : ", tis, " ==========")
+
+  # Sélectionner tous les échantillons du tissu considéré.
+  samples_tis <- rownames(meta_mRNAseq)[meta_mRNAseq$tissue == tis]
+
+  # Reconstruire un DESeqDataSet à partir des comptages bruts filtrés.
+  # Cela permet de ré-estimer les facteurs de taille séparément dans
+  # chaque tissu, plutôt que de réutiliser ceux calculés sur tous les tissus.
+  dds_tis <- DESeqDataSetFromMatrix(
+    countData = counts(dds)[, samples_tis, drop = FALSE],
+    colData = meta_mRNAseq[samples_tis, , drop = FALSE],
+    design = ~ stage
+  )
+
+  # Le stade est la seule variable explicative ; stage 1 sert de référence.
+  dds_tis$stage <- droplevels(dds_tis$stage)
+  dds_tis$stage <- relevel(dds_tis$stage, ref = "1")
+
+  # Vérifier que les trois stades sont présents et disposent
+  # d'au moins deux réplicats biologiques.
+  if (!all(stages %in% levels(dds_tis$stage))) {
+    stop("Un ou plusieurs stades sont absents pour le tissu ", tis)
+  }
+  if (any(table(dds_tis$stage)[stages] < 2)) {
+    stop("Nombre insuffisant de réplicats pour le tissu ", tis)
+  }
+
+  design(dds_tis) <- ~ stage
+  dds_tis <- DESeq(dds_tis)
+
+  coef_names <- resultsNames(dds_tis)
+  coef_stage2 <- "stage_2_vs_1"
+  coef_stage3 <- "stage_3_vs_1"
+
+  if (!all(c(coef_stage2, coef_stage3) %in% coef_names)) {
+    stop(
+      "Noms de coefficients inattendus pour ", tis, ". Coefficients : ",
+      paste(coef_names, collapse = ", ")
+    )
+  }
+
+  # Chaque stade cible est comparé à la moyenne des deux autres stades.
+  for (target_stage in stages) {
+
+    contrast_vec <- setNames(rep(0, length(coef_names)), coef_names)
+
+    if (target_stage == "1") {
+      # Stage 1 - moyenne(Stage 2, Stage 3)
+      contrast_vec[coef_stage2] <- -0.5
+      contrast_vec[coef_stage3] <- -0.5
+
+    } else if (target_stage == "2") {
+      # Stage 2 - moyenne(Stage 1, Stage 3)
+      contrast_vec[coef_stage2] <- 1
+      contrast_vec[coef_stage3] <- -0.5
+
+    } else if (target_stage == "3") {
+      # Stage 3 - moyenne(Stage 1, Stage 2)
+      contrast_vec[coef_stage3] <- 1
+      contrast_vec[coef_stage2] <- -0.5
+    }
+
+    res <- results(
+      dds_tis,
+      contrast = contrast_vec,
+      alpha = 0.05
+    )
+
+    res_df <- as.data.frame(res)
+    res_df$gene_id <- rownames(res_df)
+
+    # Conserver un nom de résultat compatible avec les sections
+    # de visualisation situées plus bas dans le script.
+    result_name <- paste0("stage", target_stage, "_", tis)
+    results_DE[[result_name]] <- res_df
+
+    # Exporter le tableau différentiel complet.
+    write.csv(
+      res_df,
+      paste0("DESeq2_", result_name, ".csv"),
+      row.names = FALSE
+    )
+
+    # Compter les gènes significatifs et ceux dépassant le seuil
+    # d'amplitude |log2FC| > 1.
+    n_sig <- sum(!is.na(res_df$padj) & res_df$padj < 0.05)
+    n_up <- sum(
+      !is.na(res_df$padj) & res_df$padj < 0.05 &
+        !is.na(res_df$log2FoldChange) & res_df$log2FoldChange > 1
+    )
+    n_down <- sum(
+      !is.na(res_df$padj) & res_df$padj < 0.05 &
+        !is.na(res_df$log2FoldChange) & res_df$log2FoldChange < -1
+    )
+
+    summary_DE[[result_name]] <- data.frame(
+      stage = target_stage,
+      tissue = tis,
+      comparison = paste0(
+        "Stage ", target_stage, " vs mean of the other two stages"
+      ),
+      n_significant_padj_lt_0_05 = n_sig,
+      n_upregulated_padj_lt_0_05_log2FC_gt_1 = n_up,
+      n_downregulated_padj_lt_0_05_log2FC_lt_minus1 = n_down
+    )
+
+    # TopGO : gènes significativement surexprimés au stade cible.
+    de_ids <- res_df$gene_id[
+      !is.na(res_df$padj) & res_df$padj < 0.05 &
+        !is.na(res_df$log2FoldChange) & res_df$log2FoldChange > 1
+    ]
+
+    # Univers : gènes testés par DESeq2 et associés à un identifiant Entrez.
+    tested_ids <- res_df$gene_id[!is.na(res_df$pvalue)]
+    universe_entrez <- unique(na.omit(gene_to_entrez[tested_ids]))
+    de_entrez <- unique(na.omit(gene_to_entrez[de_ids]))
+    de_entrez <- intersect(de_entrez, universe_entrez)
+
+    message(
+      result_name, " : ", n_sig, " gènes significatifs ; ",
+      n_up, " surexprimés ; ", n_down, " sous-exprimés ; ",
+      length(de_entrez), " gènes surexprimés annotés pour TopGO."
+    )
+
+    # Si l'annotation est insuffisante, conserver DESeq2 mais ignorer TopGO.
+    if (length(universe_entrez) == 0 || length(de_entrez) < 5) {
+      message(
+        "TopGO ignoré pour ", result_name,
+        " : univers vide ou moins de 5 gènes sélectionnés."
+      )
+      next
+    }
+
+    # Liste binaire : 1 = gène surexprimé au stade cible, 0 = autre gène testé.
+    gene_list <- factor(as.integer(universe_entrez %in% de_entrez))
+    names(gene_list) <- universe_entrez
+
+    GOdata <- new(
+      "topGOdata",
+      ontology = "BP",
+      allGenes = gene_list,
+      geneSel = function(x) x == 1,
+      annot = annFUN.org,
+      mapping = "org.Ss.eg.db",
+      ID = "entrez"
+    )
+
+    test_result <- runTest(
+      GOdata,
+      algorithm = "weight01",
+      statistic = "fisher"
+    )
+
+    go_table <- GenTable(
+      GOdata,
+      weight01Fisher = test_result,
+      orderBy = "weight01Fisher",
+      topNodes = 20
+    )
+
+    go_table$stage <- target_stage
+    go_table$tissue <- tis
+    go_table$comparison <- result_name
+    results_topGO[[result_name]] <- go_table
+
+    write.csv(
+      go_table,
+      paste0("TopGO_BP_", result_name, ".csv"),
+      row.names = FALSE
+    )
+  }
+}
+
+# Rassembler et exporter les résumés DESeq2.
+summary_DE_df <- bind_rows(summary_DE)
+write.csv(
+  summary_DE_df,
+  "DESeq2_summary_by_target_stage_tissue.csv",
+  row.names = FALSE
+)
+print(summary_DE_df)
+```
+
+
+```{r de-gene-counts, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 9. Nombre de gènes différentiellement exprimés
+############################################################
+
+# Pour chaque combinaison stade/tissu (stade cible vs moyenne des deux autres stades dans le même tissu, padj < 0.05 et |log2FC| > 1), on compte les gènes uniques :
+#   - More : plus exprimés (log2FC > 1)
+#   - Less : moins exprimés (log2FC < -1)
+
+de_counts <- bind_rows(lapply(names(results_DE), function(nm) {
+  r   <- results_DE[[nm]]
+  sig <- !is.na(r$padj) & r$padj < 0.05 & !is.na(r$log2FoldChange)
+  up   <- unique(r$gene_id[sig & r$log2FoldChange >  1])
+  down <- unique(r$gene_id[sig & r$log2FoldChange < -1])
+  both <- intersect(up, down)
+  data.frame(
+    comparison = nm,
+    stage  = sub("^stage([0-9]+)_.*$", "\\1", nm),
+    tissue = sub("^stage[0-9]+_", "", nm),
+    More = length(setdiff(up, down)),
+    Both = length(both),
+    Less = length(setdiff(down, up)),
+    stringsAsFactors = FALSE
+  )
+})) |>
+  mutate(Total = More + Both + Less)
+
+print(de_counts)
+write.csv(de_counts, "DESeq2_unique_DE_genes_by_stage_tissue.csv", row.names = FALSE)
+
+# Ordre d'affichage des tissus, couleurs (palette daltonien-compatible) et libellés.
+tissue_order  <- c("liver", "kidney", "muscle", "cerebellum")
+tissue_labels <- c("Liver", "Kidney", "Muscle", "Cerebellum")
+tissue_cols   <- c(liver = "#0072B2", kidney = "#009E73",
+                   muscle = "#E69F00", cerebellum = "#CC79A7")
+
+de_counts <- de_counts |>
+  mutate(
+    tissue_f = factor(tissue, levels = tissue_order, labels = tissue_labels),
+    stage    = factor(stage, levels = c("1", "2", "3"))
+  )
+tissue_cols_lab <- setNames(tissue_cols[tissue_order], tissue_labels)
+
+show_both <- any(de_counts$Both > 0)
+
+# ---------------------------------------------------------------
+# Graphique 1 : barres groupées, "More expressed" vs "Less expressed"
+# ---------------------------------------------------------------
+dodge_df <- de_counts |>
+  select(tissue_f, stage, More, Less) |>
+  pivot_longer(c(More, Less), names_to = "direction", values_to = "n") |>
+  mutate(direction = factor(direction, levels = c("More", "Less"),
+                            labels = c("More expressed", "Less expressed")))
+
+p_de_dodge <- ggplot(dodge_df, aes(x = tissue_f, y = n, fill = tissue_f,
+                                   alpha = stage, group = stage)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.75,
+           colour = "black", linewidth = 0.3) +
+  geom_text(aes(label = n), position = position_dodge(width = 0.85),
+            vjust = -0.4, size = 3.3, alpha = 1, show.legend = FALSE) +
+  facet_wrap(~ direction) +
+  scale_fill_manual(values = tissue_cols_lab, guide = "none") +
+  scale_alpha_manual(values = c("1" = 0.4, "2" = 0.7, "3" = 1), name = "Stage",
+                     guide = guide_legend(override.aes = list(fill = "grey20"))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Differentially expressed genes",
+    subtitle = "Each target stage vs the mean of the other two stages within each tissue (padj < 0.05, |log2FC| > 1)",
+    x = NULL, y = "Number of unique genes"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y = element_text(face = "bold"),
+    panel.grid.major.y = element_line(colour = "grey90", linewidth = 0.3)
+  )
+
+print(p_de_dodge)
+ggsave("RNAseq_DE_genes_grouped.png", p_de_dodge, width = 10, height = 6, dpi = 300)
+
+# ---------------------------------------------------------------
+# Graphique 2 : barres empilées par tissu, More + Both + Less = total
+# ---------------------------------------------------------------
+stack_levels <- c("More", "Both", "Less")
+stack_labels <- c("More expressed", "Both", "Less expressed")
+stack_cols   <- c("More expressed" = "#0072B2", "Both" = "#B3B3B3",
+                  "Less expressed" = "#D55E00")
+if (!show_both) {
+  stack_levels <- setdiff(stack_levels, "Both")
+  stack_labels <- setdiff(stack_labels, "Both")
+}
+
+stack_df <- de_counts |>
+  select(tissue_f, stage, all_of(stack_levels)) |>
+  pivot_longer(all_of(stack_levels), names_to = "direction", values_to = "n") |>
+  mutate(direction = factor(direction, levels = stack_levels, labels = stack_labels))
+
+p_de_stack <- ggplot(stack_df, aes(x = stage, y = n, fill = direction)) +
+  geom_col(width = 0.7, colour = "black", linewidth = 0.3) +
+  geom_text(data = de_counts, aes(x = stage, y = Total, label = Total),
+            inherit.aes = FALSE, vjust = -0.5, size = 3.5) +
+  facet_grid(~ tissue_f) +
+  scale_fill_manual(values = stack_cols, name = NULL) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Differentially expressed genes",
+    subtitle = paste0("Stacked: ", paste(stack_labels, collapse = " + "),
+                      " = total unique genes per tissue and stage"),
+    x = "Stage", y = "Number of unique genes"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y = element_text(face = "bold"),
+    legend.position = "bottom",
+    panel.grid.major.y = element_line(colour = "grey90", linewidth = 0.3)
+  )
+
+print(p_de_stack)
+ggsave("RNAseq_DE_genes_stacked.png", p_de_stack, width = 10, height = 6, dpi = 300)
+
+# ---------------------------------------------------------------
+# Graphique 3 : total par tissu et stade, une barre par condition
+# ---------------------------------------------------------------
+total_df <- de_counts |>
+  mutate(condition = factor(paste0(tissue, "_stage", stage),
+                            levels = paste0(rep(sort(unique(tissue)), each = 3),
+                                            "_stage", 1:3)))
+
+pastel_cols <- c(cerebellum = "#D48A8A", kidney = "#9AAFD4",
+                 liver = "#BFD8E0", muscle = "#D9C9AE")
+
+p_de_total <- ggplot(total_df, aes(x = condition, y = Total, fill = tissue)) +
+  geom_col(width = 0.7, colour = "grey50", linewidth = 0.4) +
+  geom_text(aes(label = Total), vjust = -0.4, size = 4) +
+  scale_fill_manual(values = pastel_cols, name = "Tissue") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Number of differentially expressed genes",
+    x = NULL, y = "Number of genes"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.title.y = element_text(face = "bold")
+  )
+
+print(p_de_total)
+ggsave("RNAseq_DE_genes_total.png", p_de_total, width = 9, height = 6, dpi = 300)
+```
+
+```{r Venn diagrams, message=FALSE, warning=TRUE, echo=TRUE}
+
+############################################################
+# 9.b. Venn diagrams: overlap of differentially expressed genes
+#     between the three developmental stage contrasts
+############################################################
+
+# Packages
+library(ggVennDiagram)
+library(patchwork)
+library(ggplot2)
+
+# ----------------------------------------------------------
+# 9.b.1. Extract the differentially expressed genes
+# ----------------------------------------------------------
+
+# Thresholds used in the DESeq2 analysis
+padj_threshold <- 0.05
+log2FC_threshold <- 1
+
+# Order of tissues in the final figure
+tissue_order <- c("cerebellum", "kidney", "liver", "muscle")
+
+# Create one list of genes for each stage contrast and tissue
+get_DE_genes <- function(tissue, stage) {
+
+  result_name <- paste0("stage", stage, "_", tissue)
+
+  # Check that the corresponding DESeq2 result exists
+  if (!result_name %in% names(results_DE)) {
+    stop("Missing DESeq2 result: ", result_name)
+  }
+
+  res <- results_DE[[result_name]]
+
+  # Select all significant genes, whether up- or downregulated
+  genes <- res$gene_id[
+    !is.na(res$padj) &
+      res$padj < padj_threshold &
+      !is.na(res$log2FoldChange) &
+      abs(res$log2FoldChange) > log2FC_threshold
+  ]
+
+  return(unique(genes))
+}
+
+# ----------------------------------------------------------
+# 9.b.2. Create one Venn diagram per tissue
+# ----------------------------------------------------------
+
+make_venn_tissue <- function(tissue) {
+
+  # Extract the three gene lists
+  gene_sets <- list(
+    "Stage 1" = get_DE_genes(tissue, "1"),
+    "Stage 2" = get_DE_genes(tissue, "2"),
+    "Stage 3" = get_DE_genes(tissue, "3")
+  )
+
+  # Number of genes in each set
+  n_genes <- lengths(gene_sets)
+
+  # Display the number of genes in each stage label
+  category_labels <- paste0(
+    names(gene_sets),
+    "\n(n = ", n_genes, ")"
+  )
+
+  # Create Venn diagram
+  p <- ggVennDiagram(
+    gene_sets,
+    category.names = category_labels,
+    label = "count",
+    label_alpha = 0,
+    set_size = 4,
+    edge_size = 0.8
+  ) +
+    scale_fill_gradient(
+      low = "#E8F1F8",
+      high = "#2878A5",
+      name = "Number of genes"
+    ) +
+    labs(title = tools::toTitleCase(tissue)) +
+    theme_void(base_size = 12) +
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 14,
+        hjust = 0.5
+      ),
+      legend.position = "none"
+    )
+
+  # Mettre les nombres des intersections en gras
+  p$layers[[4]]$aes_params$fontface <- "bold"
+
+  return(p)
+}
+
+# ----------------------------------------------------------
+# 9.b.3. Generate the four diagrams
+# ----------------------------------------------------------
+
+venn_plots <- lapply(
+  tissue_order,
+  make_venn_tissue
+)
+
+names(venn_plots) <- tissue_order
+
+# Combine the four diagrams into a 2 x 2 figure
+p_venn_mRNA <- wrap_plots(
+  venn_plots,
+  ncol = 2
+) +
+  plot_annotation(
+    title = "Overlap of differentially expressed genes",
+    subtitle = paste(
+      "Each developmental stage compared with the mean",
+      "of the other two stages within each tissue",
+      "(adjusted P-value < 0.05, |log2FC| > 1)"
+    ),
+    theme = theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 16,
+        hjust = 0.5
+      ),
+      plot.subtitle = element_text(
+        size = 10,
+        hjust = 0.5
+      )
+    )
+  )
+
+# Augmenter l'espace entre les colonnes
+p_venn_mRNA <- p_venn_mRNA &
+  theme(
+    plot.margin = margin(
+      t = 8,
+      r = 15,
+      b = 8,
+      l = 15,
+      unit = "pt"
+    )
+  )
+
+# Display the figure
+print(p_venn_mRNA)
+
+# ----------------------------------------------------------
+# 9.b.4. Save the figure
+# ----------------------------------------------------------
+
+ggsave(
+  "RNAseq_Venn_DE_genes.png",
+  plot = p_venn_mRNA,
+  width = 14,
+  height = 10,
+  dpi = 300,
+  bg = "white"
+)
+
+ggsave(
+  "RNAseq_Venn_DE_genes.pdf",
+  plot = p_venn_mRNA,
+  width = 14,
+  height = 10,
+  bg = "white"
+)
+
+# ----------------------------------------------------------
+# 9.b.5. Export the number of genes in each stage comparison
+# ----------------------------------------------------------
+
+venn_summary <- do.call(
+  rbind,
+  lapply(tissue_order, function(tissue) {
+
+    data.frame(
+      tissue = tissue,
+      stage = c("Stage 1", "Stage 2", "Stage 3"),
+      n_DE_genes = c(
+        length(get_DE_genes(tissue, "1")),
+        length(get_DE_genes(tissue, "2")),
+        length(get_DE_genes(tissue, "3"))
+      )
+    )
+  })
+)
+
+print(venn_summary)
+
+write.csv(
+  venn_summary,
+  "RNAseq_Venn_DE_gene_counts.csv",
+  row.names = FALSE
+)
+```
+
+
+```{r TopGO results, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 10. Combiner les résultats TopGO et créer un résumé
+############################################################
+
+# Fusionner les résultats TopGO de toutes les combinaisons disponibles.
+if (length(results_topGO) > 0) {
+
+  topGO_all <- bind_rows(results_topGO, .id = "comparison")
+
+  # Convertir la p-value en numérique pour les tris et graphiques.
+  # GenTable peut parfois écrire des valeurs sous la forme "< 1e-30".
+  topGO_all <- topGO_all |>
+    mutate(
+      weight01Fisher = as.numeric(
+        gsub("^<\\s*", "", as.character(weight01Fisher))
+      ),
+      Significant = as.numeric(as.character(Significant)),
+      Annotated = as.numeric(as.character(Annotated)),
+      Expected = as.numeric(as.character(Expected)),
+      Fold = ifelse(!is.na(Expected) & Expected > 0,
+                    Significant / Expected, NA_real_)
+    ) |>
+    arrange(stage, tissue, weight01Fisher)
+
+  write.csv(
+    topGO_all,
+    "TopGO_BP_all_stages_tissues.csv",
+    row.names = FALSE
+  )
+
+  # Résumé du nombre de termes rapportés et du nombre ayant une
+  # p-value brute < 0.05. Ce dernier nombre n'est pas une correction
+  # pour les tests multiples.
+  topGO_summary <- topGO_all |>
+    group_by(stage, tissue) |>
+    summarise(
+      n_GO_terms_reported = n(),
+      n_GO_terms_raw_p_lt_0_05 = sum(weight01Fisher < 0.05, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  write.csv(
+    topGO_summary,
+    "TopGO_BP_summary_by_target_stage_tissue.csv",
+    row.names = FALSE
+  )
+  print(topGO_summary)
+
+} else {
+  warning("Aucun résultat TopGO n'a été produit.")
+}
+```
+
+```{r Dotplot, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 11. Dot plot des termes GO enrichis
+############################################################
+
+# 11a. Le graphique affiche les 6 termes ayant les plus petites p-values
+# brutes par stade et tissu. La taille du point correspond au nombre
+# de gènes associés au terme ; la couleur correspond au rapport
+# observé/attendu (enrichissement).
+if (exists("topGO_all") && nrow(topGO_all) > 0) {
+
+  go_plot <- topGO_all |>
+    filter(
+      !is.na(weight01Fisher),
+      weight01Fisher > 0,
+      !is.na(Significant),
+      !is.na(Expected),
+      Expected > 0
+    ) |>
+    mutate(
+      neg_log10_p = -log10(pmax(weight01Fisher, 1e-300)),
+      Enrichment = Significant / Expected
+    ) |>
+    group_by(stage, tissue) |>
+    arrange(weight01Fisher, .by_group = TRUE) |>
+    slice_head(n = 6) |>
+    ungroup()
+
+  if (nrow(go_plot) > 0) {
+    p_GO <- ggplot(
+      go_plot,
+      aes(
+        x = neg_log10_p,
+        y = reorder(Term, neg_log10_p),
+        size = Significant,
+        color = Enrichment
+      )
+    ) +
+      geom_point(alpha = 0.9) +
+      facet_grid(
+        rows = vars(tissue),
+        cols = vars(stage),
+        scales = "free_y",
+        space = "free_y"
+      ) +
+      scale_color_viridis_c(
+      name = "Enrichissement",
+      option = "viridis"
+      ) +
+      scale_size_continuous(name = "Gènes") +
+      labs(
+        title = "RNA-seq - Enriched biological process (TopGO BP)",
+        x = expression(-log[10]("p-value brute")),
+        y = NULL,
+        size = "Gènes sélectionnés",
+        color = "Enrichissement"
+      ) +
+      theme_bw(base_size = 10) +
+      theme(
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        strip.text = element_text(face = "bold"),
+        axis.text.y = element_text(size = 7),
+        panel.grid.minor = element_blank()
+      )
+
+    print(p_GO)
+    ggsave("DotPlot_GO_BP_RNAseq.png", p_GO,
+           width = 14, height = 10, dpi = 300)
+  }
+}
+
+
+# 11b. Graphiques GO inspirés de Bai et al. 2023
+#      - Fig. 4A : top 10 termes GO par tissu (barres horizontales)
+#      - Fig. 6A : bulles termes GO x stades pour un tissu
+
+# Ces graphiques utilisent topGO_all (section 10) : gènes surexprimés dans
+# chaque stade cible par rapport à la moyenne des deux autres stades, dans chaque tissu. Les p-values
+# sont des p-values brutes weight01 (non corrigées).
+
+stopifnot(exists("topGO_all"), nrow(topGO_all) > 0)
+
+go_base <- topGO_all |>
+  filter(!is.na(weight01Fisher), weight01Fisher > 0) |>
+  mutate(
+    neg_log10_p = -log10(pmax(weight01Fisher, 1e-300)),
+    tissue_lab  = factor(tissue,
+                         levels = c("liver", "kidney", "muscle", "cerebellum"),
+                         labels = c("Liver", "Kidney", "Muscle", "Cerebellum"))
+  )
+
+# ---------------------------------------------------------------
+# A. Top 10 termes GO par tissu, un graphique par stade
+#    Étiquette : Terme (gènes sélectionnés / gènes annotés)
+# ---------------------------------------------------------------
+n_top <- 10
+
+for (st in sort(unique(go_base$stage))) {
+
+  go_st <- go_base |>
+    filter(stage == st) |>
+    group_by(tissue_lab) |>
+    slice_min(weight01Fisher, n = n_top, with_ties = FALSE) |>
+    ungroup() |>
+    mutate(
+      label = paste0(Term, " (", Significant, "/", Annotated, ")"),
+      key   = paste(tissue_lab, label, sep = "___"),
+      key   = reorder(key, neg_log10_p)   # ordre croissant dans chaque facette
+    )
+
+  p_go_bar <- ggplot(go_st, aes(x = neg_log10_p, y = key, fill = neg_log10_p)) +
+    geom_col(width = 0.8, colour = "grey30", linewidth = 0.2) +
+    facet_wrap(~ tissue_lab, scales = "free", ncol = 2) +
+    scale_y_discrete(labels = function(x)
+      scales::label_wrap(45)(sub("^.*___", "", x))) +
+    scale_fill_gradient(low = "#FFF3B0", high = "#E8590C", guide = "none") +
+    labs(
+      title = paste0("Stage ", st, " - top ", n_top,
+                     " GO biological processes (genes up at the target stage)"),
+      subtitle = "Label: term (selected genes / annotated genes); raw weight01 Fisher p-value",
+      x = expression(-log[10](italic(p)-value)), y = NULL
+    ) +
+    theme_classic(base_size = 11) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold", size = 12),
+      axis.text.y = element_text(size = 8)
+    )
+
+  print(p_go_bar)
+  ggsave(paste0("RNAseq_GO_top10_bars_stage", st, ".png"), p_go_bar,
+         width = 13, height = 10, dpi = 300)
+}
+
+# ---------------------------------------------------------------
+# B. Bulles termes GO x stades, un graphique par tissu
+#    Couleur = -log10(p), taille = nombre de gènes sélectionnés.
+#    On retient les n_per_stage meilleurs termes de chaque stade. Un terme
+#    absent d'un stade n'était pas dans les 20 meilleurs termes de ce stade
+#    (topNodes = 20 dans GenTable) : la case reste vide.
+# ---------------------------------------------------------------
+n_per_stage <- 8
+
+for (tis in unique(as.character(go_base$tissue))) {
+
+  go_t <- go_base |> filter(tissue == tis)
+
+  kept_terms <- go_t |>
+    group_by(stage) |>
+    slice_min(weight01Fisher, n = n_per_stage, with_ties = FALSE) |>
+    ungroup() |>
+    pull(GO.ID) |>
+    unique()
+
+  bub <- go_t |> filter(GO.ID %in% kept_terms)
+
+  # Ordre des termes : regroupés selon le stade où ils sont le plus significatifs
+  term_order <- bub |>
+    group_by(GO.ID, Term) |>
+    slice_min(weight01Fisher, n = 1, with_ties = FALSE) |>
+    ungroup() |>
+    arrange(stage, desc(neg_log10_p))
+
+  bub <- bub |>
+    mutate(Term = factor(Term, levels = rev(unique(term_order$Term))),
+           stage_lab = factor(paste("Stage", stage)))
+
+  p_go_bub <- ggplot(bub, aes(x = stage_lab, y = Term,
+                              colour = neg_log10_p, size = Significant)) +
+    geom_point() +
+    scale_colour_gradientn(
+      colours = c("#FFF7A6", "#FDBF6F", "#F46D43", "#D7191C"),
+      name = expression(-log[10](italic(p)-value))
+    ) +
+    scale_size_continuous(name = "Number of genes", range = c(2, 9)) +
+    scale_y_discrete(labels = scales::label_wrap(55)) +
+    labs(
+      title = paste0(tools::toTitleCase(tis),
+                     " - enriched GO biological processes across stages"),
+      subtitle = "Genes up at the target stage vs the mean of the other two stages, within this tissue",
+      x = NULL, y = NULL
+    ) +
+    theme_bw(base_size = 11) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(colour = "grey90"),
+      axis.text.y = element_text(size = 8)
+    )
+
+  print(p_go_bub)
+  ggsave(paste0("RNAseq_GO_bubble_", tis, ".png"), p_go_bub,
+         width = 9, height = max(4, 0.3 * nlevels(bub$Term) + 2), dpi = 300)
+}
+```
+
+```{r Heatmap, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 12. Heatmap des 50 gènes les plus variables
+############################################################
+
+# La heatmap montre les profils d'expression VST des gènes les plus
+# variables. Les valeurs sont centrées-réduites par gène (z-score)
+# pour comparer les profils, et non les niveaux absolus d'expression.
+gene_var <- matrixStats::rowVars(expr_vst, na.rm = TRUE)
+gene_var <- gene_var[is.finite(gene_var)]
+
+top_n <- min(50, length(gene_var))
+top_genes <- names(sort(gene_var, decreasing = TRUE))[seq_len(top_n)]
+mat_heat <- expr_vst[top_genes, , drop = FALSE]
+
+mat_z <- t(scale(t(mat_heat)))
+mat_z[!is.finite(mat_z)] <- 0
+
+annotation_col <- data.frame(
+  Stage = meta_mRNAseq[colnames(mat_z), "stage"],
+  Tissue = meta_mRNAseq[colnames(mat_z), "tissue"]
+)
+rownames(annotation_col) <- colnames(mat_z)
+
+# Palette de couleurs pour les annotations de la heatmap
+annotation_colors <- list(
+  Stage = c(
+    "1" = "#D9F0D3",  # Vert très clair
+    "2" = "#7BC87C",  # Vert moyen
+    "3" = "#238443"   # Vert foncé
+  ),
+  Tissue = c(
+    "cerebellum" = "#A676B5",  # Violet
+    "kidney" = "#E69F00",     # Orange
+    "liver" = "#E78AC3",     # Rose
+    "muscle" = "#40B0A6"      # Turquoise
+  )
+)
+
+# Chemin complet du fichier PNG
+png_file <- file.path(getwd(), "Heatmap_RNAseq_top50.png")
+
+# Ouvrir le périphérique graphique
+png(filename = png_file,
+    width = 3600,
+    height = 3000,
+    res = 300)
+
+# Dessiner la heatmap
+pheatmap(
+  mat_z,
+  annotation_col = annotation_col,
+  annotation_colors = annotation_colors,
+  show_rownames = FALSE,
+  show_colnames = TRUE,
+  angle_col = "45",
+  clustering_method = "ward.D2",
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  scale = "none",
+  border_color = NA,
+  fontsize = 9,
+  main = "RNA-seq - Most variable 50 genes"
+)
+
+# Fermer le périphérique pour finaliser le fichier
+dev.off()
+
+# Vérifier que le fichier a été créé
+file.exists(png_file)
+
+```
+
+```{r Script end, message=FALSE, warning=TRUE, echo=TRUE}
+############################################################
+# 13. Fin du script : fichiers principaux produits
+############################################################
+
+cat(
+  "\nAnalyse terminée. Fichiers principaux :\n",
+  "- RNAseq_sample_metadata.csv\n",
+  "- RNAseq_expression_VST_genes_en_lignes.csv\n",
+  "- RNAseq_PCA_tissue.png\n",
+  "- RNAseq_PCA_stage.png\n",
+  "- RNAseq_PCA_tissue_by_stage.png\n",
+  "- DESeq2_summary_by_stage_tissue.csv\n",
+  "- TopGO_BP_all_stages_tissues.csv (si TopGO a produit des résultats)\n",
+  "- TopGO_BP_summary_by_stage_tissue.csv (si TopGO a produit des résultats)\n",
+  "- DotPlot_GO_BP_RNAseq.png (si TopGO a produit des résultats)\n",
+  "- Heatmap_RNAseq_top50.pdf\n",
+  "- Heatmap_RNAseq_top50.png\n",
+  "- MixOmics_RNAseq_VST_samples_en_lignes.csv\n",
+  "- MixOmics_RNAseq_sample_metadata.csv\n"
+)
+```
